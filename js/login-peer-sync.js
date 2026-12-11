@@ -7,7 +7,8 @@
  * 使用者在一邊手動登出，另一邊也登出（token 過期等自動登出不算）。
  * 另外兩件只有面板做得到的事：
  * - 面板把目前商品頁網址給智慧選物當登入回跳網址（智慧選物自己只記得第一次的舊網址）
- * - 智慧選物開始整頁跳轉登入時面板記下 A/B 記號，回來登入完成時交給外層（src/login-ab.js），B 版因此會開試衣間
+ * - 智慧選物開始登入時面板記下 A/B 記號，登入完成時交給外層（src/login-ab.js），B 版因此會開試衣間
+ * 同頁有新版面板時，智慧選物的登入改成和面板一樣開彈窗（token 不經過店家頁網址）；沒有時照原本整頁跳轉。
  *
  * 同一份檔案也放在 ts-iframe-no-media/js/login-peer-sync.js，兩邊要一起改。
  * 必須能當一般 <script> 執行（智慧選物不經打包）。
@@ -31,6 +32,13 @@
     var MARKER_MAX_AGE = 10 * 60 * 1000;
     var isPanel = /(^|\.)inffits\.com$/.test(location.hostname);
     var pageUrl = null;
+    /** 智慧選物：同頁面板（新版）的視窗與網域，以及它給的商品頁網址 */
+    var panelPeer = null;
+    var peerPageUrl = null;
+    var peerVariant = null;
+    // 和面板 infFITS-oauth.js 的彈窗登入用同一個回呼頁、同一把一次性金鑰的存放位置
+    var POPUP_CALLBACK = 'https://ts-llm-chat-modal-git-feat-login-f834aa-meis-projects-cf7f7626.vercel.app/oauth-popup-done.html';
+    var POPUP_RETURN_KEY = 'inf_popup_login_return_key';
 
     // 面板：infFITS-oauth.js 把 safeStorage 掛在 window。
     // 智慧選物：inf-g-login 整支包在函式裡拿不到 safeStorage，直接讀寫 localStorage 與它掛在 window 的記憶體備援（無痕模式用）
@@ -165,15 +173,7 @@
         set(AT_KEY, JSON.stringify({ user: peer.user, at: peer.at }));
         del(OUT_KEY);
         // 和使用者自己按登入一樣清掉登出標記
-        var s = storage();
-        if (s && typeof s.clearLogoutFlag === 'function') {
-            s.clearLogoutFlag();
-        } else {
-            del('inf_user_explicitly_logged_out');
-            del('inf_logout_timestamp');
-            window._infFITS_userLoggedOut = false;
-            window._infFITS_logoutTimestamp = 0;
-        }
+        clearLogoutFlag();
         set('inf_current_provider', peer.provider);
         window.dispatchEvent(new MessageEvent('message', {
             data: {
@@ -207,32 +207,144 @@
     }
 
     // ---- A/B 記號（只有面板）----
+    // 存 localStorage：iPhone 用 LINE 登入會從 LINE App 回到新分頁，sessionStorage 帶不過去
     function rememberMarker() {
         var v = window.__inffitsLoginAbVariant;
         if (!isPanel || (v !== 'A' && v !== 'B')) return;
         try {
-            sessionStorage.setItem(MARKER_KEY, JSON.stringify({ marker: v + '.' + Date.now().toString(36) + '.0', t: Date.now() }));
+            localStorage.setItem(MARKER_KEY, JSON.stringify({ marker: v + '.' + Date.now().toString(36) + '.0', t: Date.now() }));
         } catch (e) {}
+    }
+    function dropMarker() {
+        try { localStorage.removeItem(MARKER_KEY); } catch (e) {}
     }
     function sendMarkerIfLoggedIn() {
         if (!isPanel) return;
         var rec;
-        try { rec = parse(sessionStorage.getItem(MARKER_KEY)); } catch (e) { return; }
+        try { rec = parse(localStorage.getItem(MARKER_KEY)); } catch (e) { return; }
         if (!rec) return;
         if (!rec.marker || Date.now() - rec.t > MARKER_MAX_AGE) {
-            try { sessionStorage.removeItem(MARKER_KEY); } catch (e) {}
+            dropMarker();
             return;
         }
         if (!readState().loggedIn) return;
-        try { sessionStorage.removeItem(MARKER_KEY); } catch (e) {}
+        dropMarker();
         try {
             window.parent.postMessage({ source: 'inffits-login-ab-panel', type: 'login-return', marker: rec.marker }, '*');
         } catch (e) {}
     }
 
+    // ---- 智慧選物的彈窗登入 ----
+    function b64url(bytes) {
+        var bin = '';
+        for (var i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+        return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    }
+    // 與 inf-g-login／面板相同的登入設定；state 是回呼頁，後端登入完會帶 token 轉到那裡
+    function buildAuthUrl(provider, state) {
+        if (provider === 'LINE') {
+            // LINE 授權網址不能先編碼 redirect_uri 與 state（照 inf-g-login 的寫法）
+            return 'https://access.line.me/oauth2/v2.1/authorize?response_type=code' +
+                '&client_id=2008576354' +
+                '&redirect_uri=https://api.inffits.com/inffits_account_register_and_retrieve_data/model' +
+                '&state=' + state +
+                '&scope=profile%20openid%20email&bot_prompt=normal';
+        }
+        var u = new URL('https://accounts.google.com/o/oauth2/v2/auth');
+        u.searchParams.set('client_id', '265821704236-fkdt4rrvpmuhf442c7r2dfg16i71c6qg.apps.googleusercontent.com');
+        u.searchParams.set('redirect_uri', 'https://api.inffits.com/inffits_account_register_and_retrieve_data/model');
+        u.searchParams.set('response_type', 'code');
+        u.searchParams.set('scope', 'openid profile email');
+        u.searchParams.set('state', state);
+        u.searchParams.set('access_type', 'offline');
+        u.searchParams.set('prompt', 'consent');
+        return u.toString();
+    }
+    function sendLoginClickGa(provider) {
+        var id = window.__INFFITS_GA_MEASUREMENT_ID || '';
+        try {
+            window.parent.postMessage({
+                header: 'GA4Event',
+                measurement_id: String(id),
+                event_action: provider === 'LINE' ? 'member_login_click_line' : 'member_login_click_google',
+                event_category: 'infFITS-member',
+                event_label: provider,
+                value: 1
+            }, '*');
+        } catch (e) {}
+    }
+    function clearLogoutFlag() {
+        var s = storage();
+        if (s && typeof s.clearLogoutFlag === 'function') {
+            s.clearLogoutFlag();
+            return;
+        }
+        del('inf_user_explicitly_logged_out');
+        del('inf_logout_timestamp');
+        window._infFITS_userLoggedOut = false;
+        window._infFITS_logoutTimestamp = 0;
+    }
+    /**
+     * 開彈窗登入，開成功回傳 true。和面板一樣先開回呼頁（?go=）再轉去登入頁；
+     * 回呼頁網址帶一次性金鑰與商品頁（?x=）：iPhone 切到 LINE App 後回不到這個視窗時，回呼頁把 token 加密帶回商品頁，
+     * 店家頁轉交給面板，所以金鑰交給面板保管
+     */
+    function pickerPopupLogin(provider) {
+        if (isPanel || !panelPeer || !peerPageUrl || !window.crypto || !crypto.subtle || !crypto.getRandomValues) return false;
+        var key = b64url(crypto.getRandomValues(new Uint8Array(32)));
+        // 回跳網址一定要有 ?：Guten 的載入程式遇到「商品網址#…」不會載入面板，密文就沒人接。
+        // 和面板一樣帶 inf_ab（外層 src/login-ab.js 讀取後移除），無痕模式從新分頁回來也知道是哪一版
+        var returnUrl = peerPageUrl + (peerVariant
+            ? '?inf_ab=' + peerVariant + '.' + Date.now().toString(36) + '.0'
+            : '?inf_login=popup');
+        var state = POPUP_CALLBACK + '?x=' + key + '.' + b64url(new TextEncoder().encode(returnUrl));
+        var start = POPUP_CALLBACK + '?go=' + encodeURIComponent(buildAuthUrl(provider, state)) + '&m=' + key.slice(0, 16);
+        var w = 480, h = 640;
+        var left = Math.max(0, (screen.width - w) / 2);
+        var top = Math.max(0, (screen.height - h) / 2);
+        var popup = window.open(start, 'inffits_login', 'width=' + w + ',height=' + h + ',left=' + left + ',top=' + top);
+        if (!popup) return false;
+        post(panelPeer.win, { kind: 'popup-key', key: key }, panelPeer.origin);
+        sendLoginClickGa(provider);
+        clearLogoutFlag();
+        set('inf_current_provider', provider);
+        return true;
+    }
+    var popupLoginOwner = null;
+    // 選 Google／LINE 的選單在原地登入後還開著（整頁跳轉時會被重新載入洗掉）：照面板的做法收起，不呼叫 closeModal（會多送一筆關閉選單的分析事件）
+    function closeLoginMenu() {
+        var owner = popupLoginOwner;
+        popupLoginOwner = null;
+        try {
+            if (owner && owner.config && owner.config.modalContainerId) {
+                if (typeof owner.hideModalInContainer === 'function') owner.hideModalInContainer();
+            } else if (owner && owner.modalElement && owner.modalElement.classList.contains('modal--visible')) {
+                owner.modalElement.classList.remove('modal--visible');
+            }
+        } catch (e) {}
+    }
+    var popupTokenHandled = null;
+    window.addEventListener('message', function (event) {
+        var d = event.data;
+        if (isPanel || !d || d.type !== 'inf_popup_login' || typeof d.access_token !== 'string' || !d.access_token) return;
+        if (event.origin !== new URL(POPUP_CALLBACK).origin || popupTokenHandled === d.access_token) return;
+        popupTokenHandled = d.access_token;
+        var provider = d.provider === 'LINE' ? 'LINE' : 'Google';
+        closeLoginMenu();
+        set('inf_current_provider', provider);
+        window.dispatchEvent(new MessageEvent('message', {
+            data: { MsgHeader: 'OAuth_Login_Success', access_token: d.access_token, provider: provider, userInfo: null, timestamp: Date.now() }
+        }));
+    });
+
     window.addEventListener('message', function (event) {
         var d = event.data;
         // 外層送來商品頁網址（infFITS-oauth 也收這個訊息設 oauth_return_url）：這頁的網址到了，通知智慧選物來拿
+        // 加密備援帶回來的商品頁網址已有 inf_ab 記號，外層會自己處理：面板存的記號作廢，免得記兩次登入成功
+        if (isPanel && event.source === window.parent && d && d.MsgHeader === 'Inf_Popup_Login_Return') {
+            dropMarker();
+            return;
+        }
         if (isPanel && event.source === window.parent && d && typeof d.url === 'string' && !d[TAG]) {
             // 登入回來時這個網址還帶著 token：只留網域與路徑
             try {
@@ -246,13 +358,28 @@
         if (d.kind === 'hello') {
             post(event.source, { kind: 'ask' }, event.origin);
         } else if (d.kind === 'ask') {
-            post(event.source, { kind: 'state', state: readState(), pageUrl: isPanel ? pageUrl : null }, event.origin);
+            post(event.source, {
+                kind: 'state',
+                state: readState(),
+                pageUrl: isPanel ? pageUrl : null,
+                variant: isPanel ? (window.__inffitsLoginAbVariant || null) : null
+            }, event.origin);
         } else if (d.kind === 'state') {
-            if (!isPanel && /(^|\.)inffits\.com$/.test(new URL(event.origin).hostname)) panelPeerSeen = true;
-            if (!isPanel && typeof d.pageUrl === 'string') setReturnUrl(d.pageUrl);
+            if (!isPanel && /(^|\.)inffits\.com$/.test(new URL(event.origin).hostname)) {
+                panelPeerSeen = true;
+                panelPeer = { win: event.source, origin: event.origin };
+                if (typeof d.pageUrl === 'string') {
+                    peerPageUrl = d.pageUrl;
+                    setReturnUrl(d.pageUrl);
+                }
+                peerVariant = d.variant === 'A' || d.variant === 'B' ? d.variant : null;
+            }
             apply(d.state);
         } else if (d.kind === 'login-start' && isPanel) {
             rememberMarker();
+        } else if (d.kind === 'popup-key' && isPanel && /^[A-Za-z0-9_-]{43}$/.test(d.key || '')) {
+            // 面板的 Inf_Popup_Login_Return 用這把金鑰解開店家頁轉交的密文（infFITS-oauth.js readPopupReturnKey）
+            try { localStorage.setItem(POPUP_RETURN_KEY, JSON.stringify({ k: d.key, at: Date.now() })); } catch (e) {}
         }
     });
 
@@ -276,12 +403,14 @@
         proto.__infLoginPeerHooked = true;
         var login = proto.handleLogin;
         if (typeof login === 'function') {
-            proto.handleLogin = function () {
+            proto.handleLogin = function (provider) {
                 // 面板自己的彈窗登入會帶自己的記號，智慧選物留下的作廢
-                if (isPanel) {
-                    try { sessionStorage.removeItem(MARKER_KEY); } catch (e) {}
-                }
+                if (isPanel) dropMarker();
                 broadcast('login-start');
+                if (!isPanel && pickerPopupLogin(provider === 'LINE' ? 'LINE' : 'Google')) {
+                    popupLoginOwner = this;
+                    return Promise.resolve();
+                }
                 return login.apply(this, arguments);
             };
         }
