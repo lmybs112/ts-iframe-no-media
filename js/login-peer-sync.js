@@ -170,6 +170,7 @@
     }
 
     function adoptLogin(peer) {
+        loginGaPending = null;
         set(AT_KEY, JSON.stringify({ user: peer.user, at: peer.at }));
         del(OUT_KEY);
         // 和使用者自己按登入一樣清掉登出標記
@@ -186,11 +187,43 @@
         }));
     }
     var loggingOutForPeer = false;
+    /**
+     * 跟著另一邊登出時不送會員 GA（member_logout 由使用者按登出的那一邊送過了）。
+     * handleLogout 送 GA 前沒有 await，所以只在呼叫期間把 window.parent 換成會略過會員 GA 的轉送物件，呼叫完就還原
+     */
+    function withoutMemberGa(fn) {
+        var desc = Object.getOwnPropertyDescriptor(window, 'parent');
+        var real = window.parent;
+        var quiet = new Proxy({}, {
+            get: function (target, prop) {
+                if (prop === 'postMessage') {
+                    return function (msg) {
+                        if (msg && msg.header === 'GA4Event' && msg.event_category === 'infFITS-member') return;
+                        return real.postMessage.apply(real, arguments);
+                    };
+                }
+                var value = real[prop];
+                return typeof value === 'function' ? value.bind(real) : value;
+            }
+        });
+        try {
+            Object.defineProperty(window, 'parent', { value: quiet, configurable: true, writable: true });
+        } catch (e) {
+            return fn();
+        }
+        try {
+            return fn();
+        } finally {
+            try {
+                if (desc) Object.defineProperty(window, 'parent', desc);
+            } catch (e) {}
+        }
+    }
     function adoptLogout() {
         var el = document.querySelector('inf-google-login');
         if (!el || typeof el.handleLogout !== 'function') return;
         loggingOutForPeer = true;
-        try { el.handleLogout(); } finally { loggingOutForPeer = false; }
+        try { withoutMemberGa(function () { el.handleLogout(); }); } finally { loggingOutForPeer = false; }
     }
 
     function apply(peer) {
@@ -260,18 +293,29 @@
         u.searchParams.set('prompt', 'consent');
         return u.toString();
     }
-    function sendLoginClickGa(provider) {
-        var id = window.__INFFITS_GA_MEASUREMENT_ID || '';
+    // 和 inf-g-login／infFITS-oauth 的 sendMemberGA4Event 同格式，由店家頁的 GTM 腳本轉送 gtag
+    function sendMemberGa(action, label) {
         try {
             window.parent.postMessage({
                 header: 'GA4Event',
-                measurement_id: String(id),
-                event_action: provider === 'LINE' ? 'member_login_click_line' : 'member_login_click_google',
+                measurement_id: String(window.__INFFITS_GA_MEASUREMENT_ID || ''),
+                event_action: action,
                 event_category: 'infFITS-member',
-                event_label: provider,
+                event_label: label || 'Track/Member',
                 value: 1
             }, '*');
         } catch (e) {}
+    }
+    // member_login_success 原本只在整頁跳轉回來的流程裡送，彈窗登入走 OAuth_Login_Success 不會送：
+    // 由使用者按登入的那一邊在登入完成時補送；跟著同步登入的那一邊不送，免得一次登入記兩次
+    var LOGIN_GA_MAX_AGE = 10 * 60 * 1000;
+    var loginGaPending = null;
+    function sendLoginSuccessGa() {
+        var pending = loginGaPending;
+        loginGaPending = null;
+        if (!pending || Date.now() - pending.at > LOGIN_GA_MAX_AGE || window.__infFITS_memberLoginGaSent) return;
+        window.__infFITS_memberLoginGaSent = true;
+        sendMemberGa('member_login_success', pending.provider);
     }
     function clearLogoutFlag() {
         var s = storage();
@@ -305,7 +349,7 @@
         var popup = window.open(start, 'inffits_login', 'width=' + w + ',height=' + h + ',left=' + left + ',top=' + top);
         if (!popup) return false;
         post(panelPeer.win, { kind: 'popup-key', key: key }, panelPeer.origin);
-        sendLoginClickGa(provider);
+        sendMemberGa(provider === 'LINE' ? 'member_login_click_line' : 'member_login_click_google', provider);
         clearLogoutFlag();
         set('inf_current_provider', provider);
         return true;
@@ -384,6 +428,7 @@
     });
 
     document.addEventListener('infFITS:loginSuccess', function () {
+        if (readState().loggedIn) sendLoginSuccessGa();
         sendMarkerIfLoggedIn();
         announce();
     });
@@ -404,6 +449,7 @@
         var login = proto.handleLogin;
         if (typeof login === 'function') {
             proto.handleLogin = function (provider) {
+                loginGaPending = { provider: provider === 'LINE' ? 'LINE' : 'Google', at: Date.now() };
                 // 面板自己的彈窗登入會帶自己的記號，智慧選物留下的作廢
                 if (isPanel) dropMarker();
                 broadcast('login-start');
